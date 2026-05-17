@@ -106,7 +106,13 @@ Filter chips (lowercase keys). All applied as additive AND constraints; each vis
 
 **FTS5 passthrough:** the `/` input passes raw FTS5 syntax (`AND`, `OR`, `NOT`, `"exact phrase"`) directly to SQLite. Documented in the `?` overlay so it discovers itself. Malformed queries surface the SQLite error in the status bar; the prior filter state is preserved.
 
-**Project path normalization:** an empty `project_path` (most often a synthetic or pre-v2 row) displays as `(no project)`. Hermes rows have `cli` / `cron` / `curator` as `project_path` — those are meaningful labels, kept as-is, and rendered as `(hermes:cli)` / `(hermes:cron)` / `(hermes:curator)` to disambiguate.
+**Source-prefixed project display:** the project column shows a source badge for non-CC rows so list items stay self-identifying when sources mix. Rules:
+
+- `cc` rows: project_path as-is. Empty → `(no project)`.
+- `opencode` rows: `(oc) <project_path>` or `(oc) (no project)` if empty.
+- `hermes` rows: `(hm:<project_path>)`, e.g. `(hm:cli)`, `(hm:cron)`, `(hm:curator)`. Hermes `project_path` is always one of those labels (verified against the live DB); never empty in practice.
+
+This replaces the longer `(hermes:cli)` shown in the mockup above with the more compact `(hm:cli)`. CC rows are unmarked because they're the dominant case (~88% of corpus).
 
 ## Navigation & Actions
 
@@ -124,7 +130,13 @@ Filter chips (lowercase keys). All applied as additive AND constraints; each vis
 | `?`                 | Help overlay.                                                                   |
 | `q`                 | Quit.                                                                           |
 
-All command keys are lowercase; uppercase variants exist as aliases for the lowercase action (speech-to-text often capitalizes). Mode-swap keys (`S/F/T/U`) are the exception: their uppercase form is the primary because they're not chip-applies.
+**Lowercase / uppercase key rules** (precise; `S/F/T/U` are a deliberate exception to wt's symmetric aliasing):
+
+1. Every lowercase command key (`c`, `o`, `y`, `r`, `q`, `p`, `w`) has an uppercase alias that does the same thing — this exists because speech-to-text often capitalizes. Example: `C` ≡ `c` (copy).
+2. The four mode-swap keys `S`, `F`, `T`, `U` are uppercase-primary and DO NOT alias to their lowercase counterparts. `s` is "source filter chip"; `S` is "Sessions mode". `f`/`F`, `t`/`T` are similar disjoint pairs. `u` is unassigned (no conflict).
+3. The `?` overlay calls this out so dictation users learn the rule on first hit.
+
+This keeps the four most common filter chips (`s`, `f`, `t`) on single-character mnemonics while still giving each mode a one-key swap.
 
 ### Resume Command Format
 
@@ -156,7 +168,7 @@ Identical palette to wt. Night-mode-forward, all-foreground accents, no backgrou
 | Active/focused row                         | Rep Cap pink `#e88b9f`         | Bold + `▸ ` prefix marker         |
 | Focused pane border                        | Magenta `#ff6ec7`              | —                                 |
 | Unresolved badge `⚠`                       | Magenta `#ff6ec7`              | Regular                           |
-| Source badges (`cc`/`oc`/`hm`)             | Lavender `#c5a3ff`             | Regular                           |
+| Source badges in list (`(oc)`, `(hm:cli)`) | Lavender `#c5a3ff`             | Regular                           |
 | Tag chips in detail                        | Rep Cap pink `#e88b9f`         | Regular                           |
 | Filter chips in header bar                 | Lavender `#c5a3ff`             | Regular                           |
 | Body text, separators                      | Terminal default               | Default                           |
@@ -292,13 +304,13 @@ The result is a `HashSet<String>` we intersect with the in-memory list. Malforme
 ```sql
 SELECT file_path, COUNT(DISTINCT session_id) AS n
 FROM files_touched
-WHERE session_id IN (<currently visible session ids, capped 5000>)
+WHERE session_id IN (<currently visible session ids, capped 999>)
 GROUP BY file_path
 ORDER BY n DESC
 LIMIT 500;
 ```
 
-Rebuilt only when filter state changes or `r` is pressed. The `IN` list is passed via repeated bind params, not string interpolation.
+Rebuilt only when filter state changes or `r` is pressed. The `IN` list is passed via repeated bind params, not string interpolation. Cap of 999 matches SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` so we don't have to assume a specific build-time override. If the visible set exceeds 999, the aggregate is computed in chunks of 999 and merged in Rust.
 
 ### Tags mode aggregate
 
