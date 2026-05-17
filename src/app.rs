@@ -10,7 +10,7 @@ use crate::model::{
 };
 use crate::picker::Picker;
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jiff::Timestamp;
 use ratatui::text::Line;
 use rusqlite::Connection;
@@ -131,10 +131,13 @@ impl AppState {
             Some(q) if !q.is_empty() => match db::fts::fts_match(conn, q) {
                 Ok(hits) => Some(hits),
                 Err(e) => {
+                    // Roll back the bad query so the chip bar doesn't lie
+                    // about what's filtering. Preserve prior visible state.
                     self.status = StatusLine {
                         text: format!("FTS error: {e}"),
                         transient: true,
                     };
+                    self.filters.fts_query = None;
                     return Ok(());
                 }
             },
@@ -447,11 +450,13 @@ impl AppState {
                 match key.code {
                     KeyCode::Esc => { /* close */ }
                     KeyCode::Enter => {
-                        let pick = picker.confirm();
-                        match kind {
-                            PickerKind::Project => self.apply_project(pick, conn)?,
-                            PickerKind::Tag => self.apply_tag(pick, conn)?,
-                            PickerKind::File => self.apply_file(pick, conn)?,
+                        // No match → close overlay without clearing existing chip.
+                        if let Some(pick) = picker.confirm() {
+                            match kind {
+                                PickerKind::Project => self.apply_project(Some(pick), conn)?,
+                                PickerKind::Tag => self.apply_tag(Some(pick), conn)?,
+                                PickerKind::File => self.apply_file(Some(pick), conn)?,
+                            }
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -491,6 +496,13 @@ impl AppState {
             InputMode::Normal => {}
         }
 
+        // Ctrl-C / Ctrl-D quit — the universal terminal escape hatch.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
+        {
+            return Ok(RunOutcome::Quit);
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(RunOutcome::Quit),
             KeyCode::Char('?') => {
@@ -498,6 +510,7 @@ impl AppState {
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.initial_load(conn)?;
+                self.warm_detail(conn)?;
             }
             KeyCode::Char('/') => {
                 self.open_search();

@@ -7,7 +7,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Widget, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, StatefulWidget, Widget, Wrap,
+};
 
 pub const HELP_TEXT: &str = "\
 recall — Claude session browser
@@ -91,7 +93,13 @@ pub fn render_picker(picker: &Picker, label: &str, area: Rect, buf: &mut Buffer)
             ListItem::new(Line::from(Span::styled(format!("{marker}{s}"), style)))
         })
         .collect();
-    List::new(items).render(chunks[1], buf);
+    let visible_len = items.len();
+    let list = List::new(items);
+    let mut list_state = ListState::default();
+    if visible_len > 0 {
+        list_state.select(Some(picker.selected.min(visible_len - 1)));
+    }
+    StatefulWidget::render(list, chunks[1], buf, &mut list_state);
 }
 
 pub fn render_detail_modal(lines: Vec<Line<'static>>, area: Rect, buf: &mut Buffer) {

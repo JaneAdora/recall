@@ -24,23 +24,19 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
         ));
     }
     if let Some(p) = &state.filters.project {
-        let trimmed = if p.len() > 30 {
-            format!("…{}", &p[p.len() - 29..])
-        } else {
-            p.clone()
-        };
-        chips.push(Span::styled(format!("proj:{trimmed}  "), theme::chip()));
+        chips.push(Span::styled(
+            format!("proj:{}  ", trim_tail(p, 29)),
+            theme::chip(),
+        ));
     }
     if let Some(t) = &state.filters.tag {
         chips.push(Span::styled(format!("tag:{t}  "), theme::chip()));
     }
     if let Some(f) = &state.filters.file {
-        let trimmed = if f.len() > 30 {
-            format!("…{}", &f[f.len() - 29..])
-        } else {
-            f.clone()
-        };
-        chips.push(Span::styled(format!("file:{trimmed}  "), theme::chip()));
+        chips.push(Span::styled(
+            format!("file:{}  ", trim_tail(f, 29)),
+            theme::chip(),
+        ));
     }
     if let Some(q) = &state.filters.fts_query {
         chips.push(Span::styled(format!("/{q}  "), theme::chip()));
@@ -64,6 +60,17 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     }
     let line = Line::from(chips);
     Paragraph::new(line).render(area, buf);
+}
+
+/// Keep the last `max` chars of `s`, prefixed with `…` if truncated.
+/// Char-safe so multi-byte paths don't panic on byte boundaries.
+fn trim_tail(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(count - max).collect();
+    format!("…{tail}")
 }
 
 #[cfg(test)]

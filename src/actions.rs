@@ -11,6 +11,15 @@ pub fn osc52_encode(s: &str) -> String {
     format!("\x1b]52;c;{b64}\x07")
 }
 
+/// Single-quote a shell argument so spaces / metachars in paths don't
+/// misfire the resume command. Embedded single quotes are escaped as `'\''`.
+fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".into();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Build the resume command for a session row. See spec §"Resume Command Format".
 /// Returns (command, warning) — warning is Some when cwd is unexpectedly empty
 /// for a cc/opencode row.
@@ -24,7 +33,11 @@ pub fn resume_command(row: &SessionRow) -> (String, Option<String>) {
                 )
             } else {
                 (
-                    format!("cd {} && claude --resume {}", row.cwd, row.session_id),
+                    format!(
+                        "cd {} && claude --resume {}",
+                        shell_quote(&row.cwd),
+                        row.session_id
+                    ),
                     None,
                 )
             }
@@ -37,7 +50,11 @@ pub fn resume_command(row: &SessionRow) -> (String, Option<String>) {
                 )
             } else {
                 (
-                    format!("cd {} && opencode -s {}", row.cwd, row.session_id),
+                    format!(
+                        "cd {} && opencode -s {}",
+                        shell_quote(&row.cwd),
+                        row.session_id
+                    ),
                     None,
                 )
             }
@@ -102,9 +119,26 @@ mod tests {
         let (cmd, warn) = resume_command(&r);
         assert_eq!(
             cmd,
-            "cd /home/jane/projects/recall && claude --resume abc-123"
+            "cd '/home/jane/projects/recall' && claude --resume abc-123"
         );
         assert!(warn.is_none());
+    }
+
+    #[test]
+    fn resume_cwd_with_spaces_is_quoted() {
+        let r = row(Source::Cc, "/home/jane/My Projects/recall", "xyz");
+        let (cmd, _) = resume_command(&r);
+        assert_eq!(
+            cmd,
+            "cd '/home/jane/My Projects/recall' && claude --resume xyz"
+        );
+    }
+
+    #[test]
+    fn resume_cwd_with_single_quote_is_escaped() {
+        let r = row(Source::Cc, "/home/jane/jane's-dir", "xyz");
+        let (cmd, _) = resume_command(&r);
+        assert_eq!(cmd, "cd '/home/jane/jane'\\''s-dir' && claude --resume xyz");
     }
 
     #[test]
@@ -119,7 +153,7 @@ mod tests {
     fn resume_opencode_uses_dash_s() {
         let r = row(Source::OpenCode, "/home/jane", "ses_xyz");
         let (cmd, _) = resume_command(&r);
-        assert_eq!(cmd, "cd /home/jane && opencode -s ses_xyz");
+        assert_eq!(cmd, "cd '/home/jane' && opencode -s ses_xyz");
     }
 
     #[test]

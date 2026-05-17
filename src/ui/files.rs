@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Widget};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, StatefulWidget};
 
 pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     let items: Vec<ListItem> = state
@@ -46,7 +46,12 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(Line::styled(title, theme::pane_header()));
-    List::new(items).block(block).render(area, buf);
+    let list = List::new(items).block(block);
+    let mut list_state = ListState::default();
+    if !state.files_agg.is_empty() {
+        list_state.select(Some(state.selected.min(state.files_agg.len() - 1)));
+    }
+    StatefulWidget::render(list, area, buf, &mut list_state);
 }
 
 #[cfg(test)]

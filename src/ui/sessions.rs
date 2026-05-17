@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Widget};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, StatefulWidget};
 
 pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     let cols = choose_columns(area.width);
@@ -38,7 +38,11 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
         .border_style(border_style)
         .title(Line::styled(title, theme::pane_header()));
     let list = List::new(items).block(block);
-    list.render(area, buf);
+    let mut list_state = ListState::default();
+    if !state.visible.is_empty() {
+        list_state.select(Some(state.selected.min(state.visible.len() - 1)));
+    }
+    StatefulWidget::render(list, area, buf, &mut list_state);
 }
 
 fn build_line(
