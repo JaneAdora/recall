@@ -22,9 +22,7 @@ const COLS: &str = "session_id, source, project_path, cwd, git_branch, model,
 
 /// Load every session with `file_exists = 1`, newest first.
 pub fn load_sessions(conn: &Connection) -> Result<(Vec<SessionRow>, LoadStats)> {
-    let sql = format!(
-        "SELECT {COLS} FROM sessions WHERE file_exists = 1 ORDER BY started_at DESC"
-    );
+    let sql = format!("SELECT {COLS} FROM sessions WHERE file_exists = 1 ORDER BY started_at DESC");
     let mut stmt = conn.prepare(&sql)?;
     let mut stats = LoadStats::default();
     let rows: Vec<SessionRow> = stmt

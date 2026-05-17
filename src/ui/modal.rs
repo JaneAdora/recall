@@ -97,12 +97,10 @@ pub fn render_picker(picker: &Picker, label: &str, area: Rect, buf: &mut Buffer)
 pub fn render_detail_modal(lines: Vec<Line<'static>>, area: Rect, buf: &mut Buffer) {
     let modal = centered(area, 80, 28);
     Clear.render(modal, buf);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Line::styled(
-            " Session detail (Esc to close) ",
-            theme::pane_header(),
-        ));
+    let block = Block::default().borders(Borders::ALL).title(Line::styled(
+        " Session detail (Esc to close) ",
+        theme::pane_header(),
+    ));
     Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false })

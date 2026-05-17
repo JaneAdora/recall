@@ -27,7 +27,9 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     } else {
         Line::from("↑↓ ↵ / S F T U  p s t f w  c o y r X ? q")
     };
-    Paragraph::new(line).style(Style::default()).render(area, buf);
+    Paragraph::new(line)
+        .style(Style::default())
+        .render(area, buf);
 }
 
 #[cfg(test)]

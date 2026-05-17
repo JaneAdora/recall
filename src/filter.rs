@@ -1,5 +1,7 @@
 //! Pure filter logic: given filters, decide which rows are visible.
 
+#![allow(clippy::field_reassign_with_default)] // tests prefer Default::default() then mutate
+
 use crate::model::{Filters, SessionRow};
 use jiff::Timestamp;
 use std::collections::HashSet;
@@ -167,10 +169,7 @@ mod tests {
 
     #[test]
     fn fts_intersection() {
-        let rows = vec![
-            row("a", Source::Cc, "p", 1),
-            row("b", Source::Cc, "p", 1),
-        ];
+        let rows = vec![row("a", Source::Cc, "p", 1), row("b", Source::Cc, "p", 1)];
         let mut f = Filters::default();
         f.window = Window::All;
         f.fts_query = Some("x".into());

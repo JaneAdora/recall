@@ -1,6 +1,8 @@
 //! Shared types: session rows, filter state, mode enum, etc.
 //! Pure data — no I/O, no UI.
 
+#![allow(clippy::should_implement_trait)] // intentional: from_str names match indexer DB schema
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -30,18 +32,13 @@ impl Source {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Mode {
+    #[default]
     Sessions,
     Files,
     Tags,
     Unresolved,
-}
-
-impl Default for Mode {
-    fn default() -> Self {
-        Mode::Sessions
-    }
 }
 
 impl Mode {
@@ -55,18 +52,13 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Window {
     Days7,
+    #[default]
     Days30,
     Days90,
     All,
-}
-
-impl Default for Window {
-    fn default() -> Self {
-        Window::Days30
-    }
 }
 
 impl Window {
