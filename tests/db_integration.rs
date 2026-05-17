@@ -1,5 +1,7 @@
 mod fixture;
 
+use recall::db;
+use recall::model::Source;
 use rusqlite::Connection;
 
 #[test]
@@ -10,4 +12,162 @@ fn fixture_db_has_ten_sessions() {
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 10);
+}
+
+#[test]
+fn schema_check_passes_on_fixture() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let v = db::check_schema_strict(&conn).unwrap();
+    assert_eq!(v, 2);
+}
+
+#[test]
+fn load_sessions_returns_ten_rows() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, stats) = db::sessions::load_sessions(&conn).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(stats.rows, 10);
+}
+
+#[test]
+fn load_sessions_sorted_newest_first() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, _) = db::sessions::load_sessions(&conn).unwrap();
+    let ts: Vec<_> = rows.iter().filter_map(|r| r.started_at).collect();
+    let mut sorted = ts.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(ts, sorted);
+}
+
+#[test]
+fn load_sessions_parses_sources() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, _) = db::sessions::load_sessions(&conn).unwrap();
+    assert!(rows.iter().any(|r| r.source == Source::Cc));
+    assert!(rows.iter().any(|r| r.source == Source::OpenCode));
+    assert!(rows.iter().any(|r| r.source == Source::Hermes));
+}
+
+#[test]
+fn load_sessions_handles_malformed_json() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, stats) = db::sessions::load_sessions(&conn).unwrap();
+    let bad = rows.iter().find(|r| r.session_id == "s-cc-007").unwrap();
+    assert!(bad.accomplishments.is_empty());
+    assert!(stats.skipped_json_fields >= 1);
+}
+
+#[test]
+fn detail_extras_for_known_session() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let d = db::detail::load_detail_extras(&conn, "s-cc-001").unwrap();
+    assert_eq!(d.files.len(), 2);
+    assert!(d.tags.contains(&"scaffold".to_string()));
+}
+
+#[test]
+fn detail_extras_for_unknown_session_is_empty() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let d = db::detail::load_detail_extras(&conn, "nope").unwrap();
+    assert!(d.files.is_empty());
+    assert!(d.tags.is_empty());
+}
+
+#[test]
+fn file_aggregates_for_all_sessions() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, _) = db::sessions::load_sessions(&conn).unwrap();
+    let ids: Vec<String> = rows.iter().map(|r| r.session_id.clone()).collect();
+    let aggs = db::files::load_file_aggregates(&conn, &ids, 500).unwrap();
+    let filter_agg = aggs.iter().find(|a| a.file_path == "src/filter.rs").unwrap();
+    assert_eq!(filter_agg.session_count, 1);
+}
+
+#[test]
+fn file_aggregates_empty_set_returns_empty() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let aggs = db::files::load_file_aggregates(&conn, &[], 500).unwrap();
+    assert!(aggs.is_empty());
+}
+
+#[test]
+fn file_aggregates_limit_truncates() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, _) = db::sessions::load_sessions(&conn).unwrap();
+    let ids: Vec<String> = rows.iter().map(|r| r.session_id.clone()).collect();
+    let aggs = db::files::load_file_aggregates(&conn, &ids, 3).unwrap();
+    assert!(aggs.len() <= 3);
+}
+
+#[test]
+fn tag_aggregates_and_distinct() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let (rows, _) = db::sessions::load_sessions(&conn).unwrap();
+    let ids: Vec<String> = rows.iter().map(|r| r.session_id.clone()).collect();
+    let aggs = db::tags::load_tag_aggregates(&conn, &ids).unwrap();
+    let feature = aggs.iter().find(|t| t.tag == "feature").unwrap();
+    assert_eq!(feature.session_count, 2);
+
+    let names = db::tags::distinct_tags(&conn).unwrap();
+    assert!(names.contains(&"scaffold".to_string()));
+}
+
+#[test]
+fn session_ids_with_tag_works() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let with_tag = db::tags::session_ids_with_tag(&conn, "feature").unwrap();
+    assert_eq!(with_tag.len(), 2);
+}
+
+#[test]
+fn session_ids_with_file_works() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let with_file = db::files::session_ids_with_file(&conn, "src/filter.rs").unwrap();
+    assert_eq!(with_file, vec!["s-cc-006".to_string()]);
+}
+
+#[test]
+fn distinct_projects_skips_empty() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let projects = db::tags::distinct_projects(&conn).unwrap();
+    assert!(projects.iter().all(|p| !p.is_empty()));
+    assert!(projects.contains(&"/home/jane/projects/recall".to_string()));
+}
+
+#[test]
+fn fts_matches_known_term() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let hits = db::fts::fts_match(&conn, "clipboard").unwrap();
+    assert!(hits.contains("s-cc-002"));
+}
+
+#[test]
+fn fts_empty_query_returns_empty() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let hits = db::fts::fts_match(&conn, "xyzzynope").unwrap();
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn fts_malformed_query_errors() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let r = db::fts::fts_match(&conn, "\"unmatched");
+    assert!(r.is_err());
 }
