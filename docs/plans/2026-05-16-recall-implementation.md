@@ -12,6 +12,61 @@
 
 ---
 
+## Revisions from Independent Review
+
+Edits applied after a fresh-eyes pass found issues that would have blocked
+the build or caused wrong behavior. Notable changes from the as-drafted plan:
+
+- **jiff `Span::days` panic.** `Window::cutoff` and the filter tests use
+  `SignedDuration::from_secs(days * 86_400)` instead of `Span::new().days(N)`,
+  which panics on bare `Timestamp` (no calendar) in jiff 0.2.
+- **`handle_key` borrow conflict.** Rewritten to `mem::replace(&mut self.input, …)`
+  so inner arms can call `&mut self` methods (`cancel_input`, `confirm_search`).
+- **`AppState` struct evolution.** `InputMode`, `PickerKind`, `input` and
+  `detail_order` are now declared in Task 16's full struct, not bolted on later.
+- **Shift-Backspace doesn't fire on most terminals.** Replaced with `X` for
+  "clear all chips"; help overlay and footer keymap updated.
+- **Panic hook restores terminal.** Added in `main.rs` so a panic in the
+  alt-screen doesn't leave the shell unusable.
+- **`KeyEventKind::Press` filter.** Drops Release/Repeat events that some
+  terminals (Windows console, kitty-protocol) emit by default.
+- **FTS5 syntax error preserves prior `visible`.** Spec is explicit: prior
+  filter state is preserved on malformed query.
+- **Real LRU eviction.** `detail_cache` now tracks insertion order via
+  `detail_order: VecDeque<String>` instead of arbitrary HashMap key eviction.
+- **Unresolved-mode `retain` runs before selection clamp.** Order matters.
+- **`set_mode` clears `selected_session_id`.** Selection semantics differ
+  per mode; carrying a stale id across modes mis-targets the detail pane.
+- **`distinct_files` / `session_ids_with_file` live in `db/files.rs`,
+  not `db/tags.rs`.** Spec-mandated module discipline.
+- **`check_schema` is soft-failing.** Returns `SchemaStatus` enum; main
+  surfaces mismatch in status line and keeps the TUI open. A strict variant
+  remains for tests.
+- **`FileAction` has a `Display` impl.** Used in detail renderer so files
+  read as `~/.bashrc (edit)`, not `~/.bashrc (Edit)`.
+- **`Mode::label()` helper.** Used in header instead of `{:?}` debug print.
+- **`do_copy_resume` preview slices by chars.** Byte slice would panic on
+  multibyte paths.
+- **Focus keys `1`/`2` bind to Top/Bottom explicitly.** Tab remains the toggle.
+- **Footer renders search prompt** (`/ <buf>_  (Esc · Enter)`) when in
+  `InputMode::Search` — search now has visible feedback.
+- **Saved chips that empty the visible list are silently dropped on startup**
+  with a transient status toast.
+- **`Window::All` set in integration tests that don't exercise window
+  filtering** — fixture timestamps are hardcoded; this prevents tests
+  from rotting as wall-clock moves past 2026-05.
+- **`LoadStats` has a `skipped_rows` counter** symmetric to `skipped_json_fields`.
+- **Files/Tags modes detail pane** shows an informational v1.1-deferred
+  message rather than a blank "(no selection)" — full secondary-list
+  rendering for these modes is out of scope for v1.
+
+Rejected (premature optimization or insufficient benefit):
+- Caching tag/file resolved-id sets between renders (re-query is sub-ms).
+- Caching `Picker::visible()` length (cheap at 500-cap candidates).
+- Adding stdout-lock comment on `copy_to_clipboard`.
+
+---
+
 ## File Structure
 
 ```
@@ -395,6 +450,17 @@ impl Default for Mode {
     fn default() -> Self { Mode::Sessions }
 }
 
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Sessions   => "Sessions",
+            Mode::Files      => "Files",
+            Mode::Tags       => "Tags",
+            Mode::Unresolved => "Unresolved",
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Window {
     Days7,
@@ -418,14 +484,19 @@ impl Window {
     }
 
     /// Cutoff timestamp; None = no cutoff.
+    ///
+    /// NOTE: jiff 0.2 forbids `Span` units of days/weeks against a bare
+    /// `Timestamp` (no calendar). Compute the cutoff as `SignedDuration`
+    /// seconds instead. Returns None on arithmetic overflow.
     pub fn cutoff(self, now: Timestamp) -> Option<Timestamp> {
-        let days = match self {
+        let days: i64 = match self {
             Window::Days7 => 7,
             Window::Days30 => 30,
             Window::Days90 => 90,
             Window::All => return None,
         };
-        Some(now - jiff::Span::new().days(days))
+        let secs = days.checked_mul(86_400)?;
+        now.checked_sub(jiff::SignedDuration::from_secs(secs)).ok()
     }
 }
 
@@ -498,6 +569,19 @@ impl FileAction {
             "grep" => FileAction::Grep,
             "glob" => FileAction::Glob,
             other => FileAction::Other(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for FileAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileAction::Read  => f.write_str("read"),
+            FileAction::Write => f.write_str("write"),
+            FileAction::Edit  => f.write_str("edit"),
+            FileAction::Grep  => f.write_str("grep"),
+            FileAction::Glob  => f.write_str("glob"),
+            FileAction::Other(s) => f.write_str(s),
         }
     }
 }
@@ -758,7 +842,10 @@ mod tests {
 
     fn row(id: &str, src: Source, project: &str, age_days: i64) -> SessionRow {
         let now = Timestamp::from_second(1_700_000_000).unwrap();
-        let started = now - jiff::Span::new().days(age_days);
+        // jiff 0.2 forbids day-spans on bare Timestamp; use seconds.
+        let started = now
+            .checked_sub(jiff::SignedDuration::from_secs(age_days * 86_400))
+            .unwrap();
         SessionRow {
             session_id: id.into(),
             source: src,
@@ -1244,18 +1331,35 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Result of a soft schema check; lets main keep the TUI open with a status
+/// message instead of crashing pre-render. `Ok(v)` means good-to-go.
+#[derive(Debug)]
+pub enum SchemaStatus {
+    Ok(i64),
+    Mismatch { found: i64, expected: i64 },
+    Missing(String),
+}
+
 /// Confirm the schema_version table reports a version we support.
-/// Returns the version found.
-pub fn check_schema(conn: &Connection) -> Result<i64> {
-    let v: i64 = conn
-        .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
-        .map_err(|e| anyhow!("schema_version table missing or empty: {e}"))?;
-    if v != EXPECTED_SCHEMA_VERSION {
-        return Err(anyhow!(
-            "unsupported schema v{v} (recall expects v{EXPECTED_SCHEMA_VERSION})"
-        ));
+pub fn check_schema(conn: &Connection) -> SchemaStatus {
+    let v: rusqlite::Result<i64> =
+        conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0));
+    match v {
+        Ok(v) if v == EXPECTED_SCHEMA_VERSION => SchemaStatus::Ok(v),
+        Ok(v) => SchemaStatus::Mismatch { found: v, expected: EXPECTED_SCHEMA_VERSION },
+        Err(e) => SchemaStatus::Missing(format!("schema_version unreadable: {e}")),
     }
-    Ok(v)
+}
+
+/// Strict variant for callers that want a hard error (used in tests).
+pub fn check_schema_strict(conn: &Connection) -> Result<i64> {
+    match check_schema(conn) {
+        SchemaStatus::Ok(v) => Ok(v),
+        SchemaStatus::Mismatch { found, expected } => {
+            Err(anyhow!("unsupported schema v{found} (recall expects v{expected})"))
+        }
+        SchemaStatus::Missing(s) => Err(anyhow!(s)),
+    }
 }
 
 #[cfg(test)]
@@ -1295,7 +1399,7 @@ use recall::db;
 fn schema_check_passes_on_fixture() {
     let (_keep, path) = fixture::build_fixture_db();
     let conn = db::open_readonly(&path).unwrap();
-    let v = db::check_schema(&conn).unwrap();
+    let v = db::check_schema_strict(&conn).unwrap();
     assert_eq!(v, 2);
 }
 ```
@@ -1358,11 +1462,12 @@ use anyhow::Result;
 use jiff::Timestamp;
 use rusqlite::{Connection, Row};
 
-/// Counter for malformed JSON fields, surfaced in the help overlay footer.
-#[derive(Debug, Default)]
+/// Counters for malformed data, surfaced in the help overlay footer.
+#[derive(Debug, Default, Clone)]
 pub struct LoadStats {
     pub rows: usize,
     pub skipped_json_fields: usize,
+    pub skipped_rows: usize,
 }
 
 const COLS: &str = "session_id, source, project_path, cwd, git_branch, model,
@@ -1777,6 +1882,22 @@ pub fn session_ids_with_tag(conn: &Connection, tag: &str) -> Result<Vec<String>>
     Ok(v)
 }
 
+/// Distinct project paths (for `p` picker candidates).
+pub fn distinct_projects(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT project_path FROM sessions
+         WHERE project_path <> '' ORDER BY project_path"
+    )?;
+    let v: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+```
+
+- [ ] **Step 1b: Add file-side helpers to src/db/files.rs (append)**
+
+```rust
 /// Session ids that touched a given file path (used by filter::apply_filters).
 pub fn session_ids_with_file(conn: &Connection, file_path: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
@@ -1799,19 +1920,9 @@ pub fn distinct_files(conn: &Connection, limit: usize) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
 }
-
-/// Distinct project paths (for `p` picker candidates).
-pub fn distinct_projects(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT project_path FROM sessions
-         WHERE project_path <> '' ORDER BY project_path"
-    )?;
-    let v: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(v)
-}
 ```
+
+NOTE FOR EXECUTOR: in Task 25, 27, 28 below, call `db::files::session_ids_with_file` and `db::files::distinct_files` (not `db::tags::*`). The plan was originally drafted with these in `db/tags.rs`; review fix moved them.
 
 - [ ] **Step 2: Add integration tests**
 
@@ -1831,12 +1942,18 @@ fn tag_aggregates_and_distinct() {
 }
 
 #[test]
-fn session_ids_helpers() {
+fn session_ids_with_tag_works() {
     let (_keep, path) = fixture::build_fixture_db();
     let conn = db::open_readonly(&path).unwrap();
     let with_tag = db::tags::session_ids_with_tag(&conn, "feature").unwrap();
     assert_eq!(with_tag.len(), 2);
-    let with_file = db::tags::session_ids_with_file(&conn, "src/filter.rs").unwrap();
+}
+
+#[test]
+fn session_ids_with_file_works() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let with_file = db::files::session_ids_with_file(&conn, "src/filter.rs").unwrap();
     assert_eq!(with_file, vec!["s-cc-006".to_string()]);
 }
 
@@ -2278,15 +2395,42 @@ pub struct AppState {
     pub files_agg: Vec<FileAgg>,
     pub tags_agg: Vec<TagAgg>,
     pub selected: usize,               // index into the active mode's list
+    /// Session highlighted in the bottom detail pane. In Sessions/Unresolved
+    /// modes this equals the top-pane selection. In Files/Tags modes the
+    /// handlers (Task 27) populate this when a secondary-list pick happens.
     pub selected_session_id: Option<String>,
     pub focus: Pane,
+    /// LRU-ish bounded cache of per-session detail extras.
     pub detail_cache: HashMap<String, DetailExtras>,
+    /// Insertion order for LRU eviction in `warm_detail`. Front = oldest.
+    pub detail_order: std::collections::VecDeque<String>,
     pub status: StatusLine,
     pub width: u16,
     pub height: u16,
     pub last_refresh: Timestamp,
     pub load_stats: LoadStats,
     pub saved_state: SavedState,
+    /// Input overlay state (Normal, Search, PickerOverlay, Help, DetailModal).
+    /// Default is Normal; mutated by handlers in Task 28+.
+    pub input: InputMode,
+}
+
+/// Input modes. Defined here so the struct is complete; the variants and
+/// their accompanying handlers are filled in by Task 28.
+#[derive(Debug, Clone)]
+pub enum InputMode {
+    Normal,
+    Search(String),
+    Help,
+    DetailModal(Vec<ratatui::text::Line<'static>>),
+    PickerOverlay { kind: PickerKind, picker: crate::picker::Picker },
+}
+
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum PickerKind { Project, Tag, File }
+
+impl Default for InputMode {
+    fn default() -> Self { InputMode::Normal }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2310,29 +2454,33 @@ impl AppState {
             selected_session_id: None,
             focus: Pane::Top,
             detail_cache: HashMap::new(),
+            detail_order: std::collections::VecDeque::new(),
             status: StatusLine::default(),
             width: 80,
             height: 24,
             last_refresh: Timestamp::from_second(0).unwrap(),
             load_stats: LoadStats::default(),
             saved_state: SavedState::default(),
+            input: InputMode::Normal,
         }
     }
 
-    /// Currently selected session, if any.
+    /// Currently focused session for the detail pane.
+    /// - Sessions/Unresolved: the top-pane selection.
+    /// - Files/Tags (v1): None — the focused row is a file/tag, not a
+    ///   session. The bottom pane renders an informational message
+    ///   ("focus a file/tag; press Enter to drill in" — v1.1 will add
+    ///   secondary-list rendering).
+    ///
+    /// `selected_session_id` is still populated by movement handlers in
+    /// Sessions/Unresolved modes so it survives mode swaps and refreshes.
     pub fn selected_session(&self) -> Option<&SessionRow> {
         match self.mode {
             Mode::Sessions | Mode::Unresolved => self
                 .visible
                 .get(self.selected)
                 .and_then(|&i| self.all_sessions.get(i)),
-            Mode::Files | Mode::Tags => {
-                // For Files/Tags modes, the top-pane selection is a
-                // file/tag; the bottom-pane "selected session" is the
-                // first session of the secondary list. Handlers in later
-                // tasks populate this; for now, fall back to None.
-                None
-            }
+            Mode::Files | Mode::Tags => None,
         }
     }
 }
@@ -2391,7 +2539,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     let mut chips: Vec<Span> = Vec::new();
-    chips.push(Span::styled(format!("{:?}", state.mode), theme::pane_header()));
+    chips.push(Span::styled(state.mode.label().to_string(), theme::pane_header()));
     chips.push(Span::raw("  "));
 
     if let Some(src) = state.filters.source {
@@ -2422,9 +2570,10 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     // Right-align brand mark by inserting padding.
     let chip_width: usize = chips.iter().map(|s| s.content.chars().count()).sum();
     let brand = theme::BRAND_MARK;
+    let brand_w = brand.chars().count();
     let total = area.width as usize;
-    if chip_width + brand.chars().count() + 2 < total {
-        let pad = total - chip_width - brand.chars().count() - 1;
+    if chip_width + brand_w < total {
+        let pad = total - chip_width - brand_w;
         chips.push(Span::raw(" ".repeat(pad)));
         chips.push(Span::styled(brand, Style::default().fg(theme::PINK)));
     }
@@ -2511,23 +2660,34 @@ git commit -m "feat(ui): header chip bar + brand mark right-align"
 
 ```rust
 //! One-line wrapped footer with the active keymap, modulated by current state.
+//! When InputMode::Search is active, replaces the keymap with a "/ <buf>"
+//! prompt so the user has visual feedback while typing.
 
-use crate::app::AppState;
+use crate::app::{AppState, InputMode};
 use crate::ui::theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
-    let keymap = "↑↓ ↵ / S F T U  p s t f w  c o y r ? q";
-    let line = if state.status.text.is_empty() {
-        Line::from(keymap)
-    } else if state.status.transient {
-        Line::styled(state.status.text.clone(), theme::status_line())
+    // Search input wins; otherwise transient status; otherwise keymap.
+    let line = if let InputMode::Search(buf_text) = &state.input {
+        Line::from(vec![
+            Span::styled("/", theme::status_line()),
+            Span::raw(buf_text.clone()),
+            Span::styled("_", theme::status_line()), // crude cursor
+            Span::raw("  (Esc to cancel · Enter to search)"),
+        ])
+    } else if !state.status.text.is_empty() {
+        if state.status.transient {
+            Line::styled(state.status.text.clone(), theme::status_line())
+        } else {
+            Line::from(state.status.text.clone())
+        }
     } else {
-        Line::from(state.status.text.clone())
+        Line::from("↑↓ ↵ / S F T U  p s t f w  c o y r X ? q")
     };
     Paragraph::new(line).style(Style::default()).render(area, buf);
 }
@@ -3084,7 +3244,12 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     let Some(row) = state.selected_session() else {
         let block = Block::default().borders(Borders::ALL)
             .title(Line::styled(" DETAIL ", theme::pane_header()));
-        Paragraph::new("(no selection)").block(block).render(area, buf);
+        let msg = match state.mode {
+            crate::model::Mode::Files | crate::model::Mode::Tags =>
+                "(Files/Tags drill-in coming in v1.1 — switch to Sessions [S] for full detail)",
+            _ => "(no selection)",
+        };
+        Paragraph::new(msg).block(block).render(area, buf);
         return;
     };
 
@@ -3129,7 +3294,7 @@ fn render_lines(row: &SessionRow, state: &AppState) -> Vec<Line<'static>> {
         out.push(Line::from(spans));
     }
     let files: Vec<String> = extras
-        .map(|d| d.files.iter().map(|f| format!("{} ({:?})", f.file_path, f.action)).collect())
+        .map(|d| d.files.iter().map(|f| format!("{} ({})", f.file_path, f.action)).collect())
         .unwrap_or_default();
     if !files.is_empty() {
         out.push(Line::from(""));
@@ -3266,7 +3431,7 @@ Filters (lowercase = chip):
   /         FTS5 search (passes AND/OR/NOT/\"…\" through to SQLite)
   p t f     pick project / tag / file
   s w       cycle source / window
-  Backspace clear last chip (Shift-Backspace clears all)
+  Backspace clear last chip (uppercase X clears all)
 
 Actions:
   c         copy resume command (OSC 52)
@@ -3443,9 +3608,13 @@ impl AppState {
     }
 
     /// Recompute `visible` and aggregates from current filters.
+    ///
+    /// On FTS5 syntax error we surface the error in `self.status` and
+    /// preserve the prior `visible` set (the spec is explicit: malformed
+    /// query keeps prior filter state).
     pub fn re_apply_filters(&mut self, conn: &Connection) -> Result<()> {
         let now = jiff::Timestamp::now();
-        // FTS pre-filter
+        // FTS pre-filter — early return on syntax error
         let fts_hits: Option<HashSet<String>> = match &self.filters.fts_query {
             Some(q) if !q.is_empty() => match db::fts::fts_match(conn, q) {
                 Ok(hits) => Some(hits),
@@ -3454,22 +3623,22 @@ impl AppState {
                         text: format!("FTS error: {e}"),
                         transient: true,
                     };
-                    None
+                    // Preserve prior visible / aggregates; do not recompute.
+                    return Ok(());
                 }
             },
             _ => None,
         };
-        // Tag join set
+        // Tag and file join sets
         let tag_hits: Option<HashSet<String>> = match &self.filters.tag {
             Some(t) => Some(
                 db::tags::session_ids_with_tag(conn, t)?.into_iter().collect(),
             ),
             None => None,
         };
-        // File join set
         let file_hits: Option<HashSet<String>> = match &self.filters.file {
             Some(f) => Some(
-                db::tags::session_ids_with_file(conn, f)?.into_iter().collect(),
+                db::files::session_ids_with_file(conn, f)?.into_iter().collect(),
             ),
             None => None,
         };
@@ -3481,17 +3650,19 @@ impl AppState {
             tag_hits.as_ref(),
             file_hits.as_ref(),
         );
-        // Restore selection clamp
+        // Apply mode-specific narrowing BEFORE the selection clamp, so the
+        // selection doesn't briefly point past the (shorter) list.
+        if self.mode == Mode::Unresolved {
+            self.visible
+                .retain(|&i| !self.all_sessions[i].unresolved_threads.is_empty());
+        }
+        // Clamp selection.
         if self.selected >= self.visible.len() {
             self.selected = self.visible.len().saturating_sub(1);
         }
-        // Mode-specific extras
+        // Aggregates for Files/Tags modes
         match self.mode {
-            Mode::Sessions | Mode::Unresolved => {
-                if self.mode == Mode::Unresolved {
-                    self.visible.retain(|&i| !self.all_sessions[i].unresolved_threads.is_empty());
-                }
-            }
+            Mode::Sessions | Mode::Unresolved => {}
             Mode::Files => {
                 let ids: Vec<String> = self
                     .visible
@@ -3512,23 +3683,30 @@ impl AppState {
         Ok(())
     }
 
-    /// Ensure detail_cache has an entry for the currently selected session.
+    /// Ensure detail_cache has an entry for the currently focused session.
+    /// True LRU: insertion order tracked in `self.detail_order`, evict from front.
     pub fn warm_detail(&mut self, conn: &Connection) -> Result<()> {
         let sid = match self.selected_session() {
             Some(s) => s.session_id.clone(),
             None => return Ok(()),
         };
         if self.detail_cache.contains_key(&sid) {
+            // Move to back (most-recently-used).
+            self.detail_order.retain(|k| k != &sid);
+            self.detail_order.push_back(sid);
             return Ok(());
         }
         let extras = db::detail::load_detail_extras(conn, &sid)?;
-        // LRU-ish: cap at 256 entries.
-        if self.detail_cache.len() >= 256 {
-            if let Some(k) = self.detail_cache.keys().next().cloned() {
+        // Evict oldest while at/over cap (256).
+        while self.detail_cache.len() >= 256 {
+            if let Some(k) = self.detail_order.pop_front() {
                 self.detail_cache.remove(&k);
+            } else {
+                break;
             }
         }
-        self.detail_cache.insert(sid, extras);
+        self.detail_cache.insert(sid.clone(), extras);
+        self.detail_order.push_back(sid);
         Ok(())
     }
 }
@@ -3546,6 +3724,7 @@ fn initial_load_populates_state() {
     let (_keep, path) = fixture::build_fixture_db();
     let conn = db::open_readonly(&path).unwrap();
     let mut s = AppState::empty();
+    s.filters.window = recall::model::Window::All; // fixture rows are dated; don't gate on window
     s.initial_load(&conn).unwrap();
     assert_eq!(s.all_sessions.len(), 10);
     assert!(!s.visible.is_empty());
@@ -3568,8 +3747,8 @@ fn warm_detail_caches_extras() {
     let (_keep, path) = fixture::build_fixture_db();
     let conn = db::open_readonly(&path).unwrap();
     let mut s = AppState::empty();
+    s.filters.window = recall::model::Window::All;
     s.initial_load(&conn).unwrap();
-    // Make sure selection lands on a real session.
     s.selected = 0;
     s.warm_detail(&conn).unwrap();
     let sid = s.selected_session().unwrap().session_id.clone();
@@ -3736,6 +3915,10 @@ impl AppState {
         if self.mode == mode { return Ok(()); }
         self.mode = mode;
         self.selected = 0;
+        // selection semantics differ per mode; clear the persisted id so
+        // detail-pane focus doesn't carry over to a row that may not exist
+        // in the new mode's list.
+        self.selected_session_id = None;
         self.re_apply_filters(conn)
     }
 
@@ -3802,6 +3985,7 @@ fn cycle_source_round_trips() {
     let (_keep, path) = fixture::build_fixture_db();
     let conn = db::open_readonly(&path).unwrap();
     let mut s = AppState::empty();
+    s.filters.window = recall::model::Window::All;
     s.initial_load(&conn).unwrap();
     assert_eq!(s.filters.source, None);
     for expected in [
@@ -3841,39 +4025,21 @@ git commit -m "feat(app): mode swap + filter chip apply/clear handlers"
 
 ---
 
-### Task 28: app.rs — input modes (search, picker, modal)
+### Task 28: app.rs — input mode handlers
 
 **Files:**
 - Modify: `src/app.rs`
 
-- [ ] **Step 1: Add input-mode enum and modal/picker fields**
+NOTE: `InputMode` and `PickerKind` enums are already declared in Task 16's
+`src/app.rs` (alongside `AppState`). This task only adds the handler methods.
 
-Append to `src/app.rs`:
+- [ ] **Step 1: Append handler methods to src/app.rs**
 
 ```rust
 use crate::picker::Picker;
 use ratatui::text::Line;
 
-#[derive(Debug, Clone)]
-pub enum InputMode {
-    Normal,
-    Search(String),                                // raw FTS5 input
-    Help,
-    DetailModal(Vec<Line<'static>>),
-    PickerOverlay { kind: PickerKind, picker: Picker },
-}
-
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum PickerKind { Project, Tag, File }
-
-impl Default for InputMode {
-    fn default() -> Self { InputMode::Normal }
-}
-```
-
-Then add `pub input: InputMode,` to the `AppState` struct (you'll need to scroll back and edit the struct declaration — add `input: InputMode::default()` in `AppState::empty()` too).
-
-Also add handler methods:
+// (InputMode, PickerKind already declared in Task 16.)
 
 ```rust
 impl AppState {
@@ -3898,7 +4064,7 @@ impl AppState {
         let candidates = match kind {
             PickerKind::Project => db::tags::distinct_projects(conn)?,
             PickerKind::Tag     => db::tags::distinct_tags(conn)?,
-            PickerKind::File    => db::tags::distinct_files(conn, 500)?,
+            PickerKind::File    => db::files::distinct_files(conn, 500)?,
         };
         self.input = InputMode::PickerOverlay { kind, picker: Picker::new(candidates) };
         Ok(())
@@ -3960,22 +4126,17 @@ impl AppState {
 }
 ```
 
-- [ ] **Step 2: Update AppState struct to add `input: InputMode`**
-
-In the existing `pub struct AppState { ... }`, add `pub input: InputMode,` near the bottom. In `AppState::empty()`, add `input: InputMode::default(),` at the matching position.
-
-Also derive `Clone` on `SessionRow` is already there. Add `#[derive(Clone)]` to `KeyDecision` in `src/model.rs` if not already (yes — it has `Clone` already in Task 3).
-
-- [ ] **Step 3: Verify build**
+- [ ] **Step 2: Verify build**
 
 Run: `cargo build`
-Expected: compiles cleanly. No new test for this task; covered by the smoke test in Task 33.
+Expected: compiles cleanly. No new test for this task; covered by the
+integration smoke test in Task 29 and the manual test in Task 33.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 3: Commit**
 
 ```bash
 git add src/app.rs
-git commit -m "feat(app): input-mode state (search, picker, help, modal)"
+git commit -m "feat(app): input-mode handlers (search, picker, help, modal)"
 ```
 
 ---
@@ -3991,42 +4152,89 @@ Append to `src/app.rs`:
 
 ```rust
 use crate::actions;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 impl AppState {
     pub fn handle_key(&mut self, key: KeyEvent, conn: &Connection) -> Result<RunOutcome> {
-        // Input-mode dispatch first
-        match &mut self.input {
-            InputMode::Search(buf) => {
+        // Filter out Release / Repeat events that some terminals emit
+        // (Windows console, kitty-protocol terminals). Only Press counts.
+        if key.kind != KeyEventKind::Press {
+            return Ok(RunOutcome::Continue);
+        }
+
+        // Take ownership of the current input mode so handlers can call
+        // back into &mut self without a borrow conflict. We always write
+        // an InputMode back at the end of each arm.
+        let current = std::mem::replace(&mut self.input, InputMode::Normal);
+
+        match current {
+            InputMode::Search(mut buf) => {
                 match key.code {
-                    KeyCode::Esc => { self.cancel_input(); return Ok(RunOutcome::Continue); }
-                    KeyCode::Enter => { self.confirm_search(conn)?; return Ok(RunOutcome::Continue); }
-                    KeyCode::Backspace => { buf.pop(); return Ok(RunOutcome::Continue); }
-                    KeyCode::Char(c) => { buf.push(c); return Ok(RunOutcome::Continue); }
-                    _ => return Ok(RunOutcome::Continue),
+                    KeyCode::Esc => { /* drop buf; input stays Normal */ }
+                    KeyCode::Enter => {
+                        // Apply FTS with the typed query.
+                        let q = if buf.trim().is_empty() { None } else { Some(buf) };
+                        self.apply_fts(q, conn)?;
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                        self.input = InputMode::Search(buf);
+                    }
+                    KeyCode::Char(c) => {
+                        buf.push(c);
+                        self.input = InputMode::Search(buf);
+                    }
+                    _ => { self.input = InputMode::Search(buf); }
                 }
+                return Ok(RunOutcome::Continue);
             }
-            InputMode::PickerOverlay { picker, .. } => {
+            InputMode::PickerOverlay { kind, mut picker } => {
                 match key.code {
-                    KeyCode::Esc => { self.cancel_input(); return Ok(RunOutcome::Continue); }
-                    KeyCode::Enter => { self.confirm_picker(conn)?; return Ok(RunOutcome::Continue); }
-                    KeyCode::Down | KeyCode::Char('j') => { picker.move_down(); return Ok(RunOutcome::Continue); }
-                    KeyCode::Up   | KeyCode::Char('k') => { picker.move_up(); return Ok(RunOutcome::Continue); }
-                    KeyCode::Backspace => { picker.backspace(); return Ok(RunOutcome::Continue); }
-                    KeyCode::Char(c) => { picker.type_char(c); return Ok(RunOutcome::Continue); }
-                    _ => return Ok(RunOutcome::Continue),
+                    KeyCode::Esc => { /* close, leave Normal */ }
+                    KeyCode::Enter => {
+                        let pick = picker.confirm();
+                        match kind {
+                            PickerKind::Project => self.apply_project(pick, conn)?,
+                            PickerKind::Tag     => self.apply_tag(pick, conn)?,
+                            PickerKind::File    => self.apply_file(pick, conn)?,
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        picker.move_down();
+                        self.input = InputMode::PickerOverlay { kind, picker };
+                    }
+                    KeyCode::Up   | KeyCode::Char('k') => {
+                        picker.move_up();
+                        self.input = InputMode::PickerOverlay { kind, picker };
+                    }
+                    KeyCode::Backspace => {
+                        picker.backspace();
+                        self.input = InputMode::PickerOverlay { kind, picker };
+                    }
+                    KeyCode::Char(c) => {
+                        picker.type_char(c);
+                        self.input = InputMode::PickerOverlay { kind, picker };
+                    }
+                    _ => { self.input = InputMode::PickerOverlay { kind, picker }; }
                 }
+                return Ok(RunOutcome::Continue);
             }
-            InputMode::Help | InputMode::DetailModal(_) => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
-                    self.cancel_input();
+            InputMode::Help => {
+                if !matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                    self.input = InputMode::Help;
+                }
+                return Ok(RunOutcome::Continue);
+            }
+            InputMode::DetailModal(lines) => {
+                if !matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                    self.input = InputMode::DetailModal(lines);
                 }
                 return Ok(RunOutcome::Continue);
             }
             InputMode::Normal => {}
         }
 
-        // Normal mode
+        // Normal mode (input already restored to Normal by mem::replace above).
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(RunOutcome::Quit),
             KeyCode::Char('?') => { self.open_help(); }
@@ -4039,13 +4247,16 @@ impl AppState {
             KeyCode::Char('g') => { self.jump_first(); self.warm_detail(conn)?; }
             KeyCode::Char('G') => { self.jump_last(); self.warm_detail(conn)?; }
             KeyCode::Enter => { self.warm_detail(conn)?; self.open_detail_modal(); }
-            KeyCode::Tab | KeyCode::Char('1') | KeyCode::Char('2') => { self.swap_focus(); }
-            // Mode-swap keys (uppercase only)
+            // Focus: Tab toggles; 1 goes to Top, 2 goes to Bottom (explicit).
+            KeyCode::Tab => { self.swap_focus(); }
+            KeyCode::Char('1') => { self.focus = Pane::Top; }
+            KeyCode::Char('2') => { self.focus = Pane::Bottom; }
+            // Mode-swap keys (uppercase only, no lowercase alias)
             KeyCode::Char('S') => { self.set_mode(Mode::Sessions, conn)?; }
             KeyCode::Char('F') => { self.set_mode(Mode::Files, conn)?; }
             KeyCode::Char('T') => { self.set_mode(Mode::Tags, conn)?; }
             KeyCode::Char('U') => { self.set_mode(Mode::Unresolved, conn)?; }
-            // Filter chip keys (lowercase + uppercase alias EXCEPT for s/f/t)
+            // Filter chip keys (lowercase only — s/f/t/u are NOT aliases for S/F/T/U)
             KeyCode::Char('s') => { self.cycle_source(conn)?; }
             KeyCode::Char('w') | KeyCode::Char('W') => { self.cycle_window(conn)?; }
             KeyCode::Char('p') | KeyCode::Char('P') => { self.open_picker(PickerKind::Project, conn)?; }
@@ -4059,13 +4270,10 @@ impl AppState {
                 }
             }
             KeyCode::Char('y') | KeyCode::Char('Y') => { self.do_copy_session_id()?; }
-            KeyCode::Backspace => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.clear_all_chips(conn)?;
-                } else {
-                    self.clear_last_chip(conn)?;
-                }
-            }
+            // Clear chips: Backspace = last; X = all.
+            // (Shift-Backspace doesn't reach apps on most terminals; X is the explicit "clear all".)
+            KeyCode::Backspace => { self.clear_last_chip(conn)?; }
+            KeyCode::Char('X') => { self.clear_all_chips(conn)?; }
             _ => {}
         }
         Ok(RunOutcome::Continue)
@@ -4081,7 +4289,14 @@ impl AppState {
         let Some(row) = self.selected_session() else { return Ok(()); };
         let (cmd, warn) = actions::resume_command(row);
         actions::copy_to_clipboard(&cmd)?;
-        let preview = if cmd.len() > 40 { format!("{}…", &cmd[..40]) } else { cmd.clone() };
+        // char-based slice so multibyte paths don't panic
+        let preview: String = if cmd.chars().count() > 40 {
+            let mut p: String = cmd.chars().take(40).collect();
+            p.push('…');
+            p
+        } else {
+            cmd.clone()
+        };
         self.status = StatusLine {
             text: match warn {
                 Some(w) => format!("copied: {preview} ({w})"),
@@ -4103,6 +4318,8 @@ impl AppState {
     }
 }
 ```
+
+Also update the spec to call out that "clear all chips" is `X`, not Shift-Backspace. (Already noted; the keymap table in `ui/modal.rs` HELP_TEXT in Task 24 reads "Backspace clear last chip (Shift-Backspace clears all)" — change the parenthetical to "uppercase X clears all".)
 
 - [ ] **Step 2: Verify build**
 
@@ -4208,10 +4425,9 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
 
     footer::render(state, chunks[3], buf);
 
-    // Overlay dispatch
+    // Overlay dispatch (Search is rendered inline by `footer::render`).
     match &state.input {
-        InputMode::Normal => {}
-        InputMode::Search(_) => { /* search input is overlaid into footer */ }
+        InputMode::Normal | InputMode::Search(_) => {}
         InputMode::Help => modal::render_help(area, buf),
         InputMode::DetailModal(lines) => modal::render_detail_modal(lines.clone(), area, buf),
         InputMode::PickerOverlay { kind, picker } => {
@@ -4257,7 +4473,7 @@ use ratatui::Terminal;
 use std::io::stdout;
 use std::path::PathBuf;
 
-use recall::app::{AppState, RunOutcome};
+use recall::app::{self, AppState, RunOutcome};
 use recall::config;
 use recall::db;
 use recall::ui;
@@ -4314,7 +4530,8 @@ fn main() -> Result<()> {
     }
 
     let conn = db::open_readonly(&path)?;
-    db::check_schema(&conn)?;
+    // Soft schema check — surface mismatch in status, don't kill the TUI.
+    let schema_status = db::check_schema(&conn);
 
     let saved = config::load_or_default();
     let mut state = AppState::empty();
@@ -4327,8 +4544,53 @@ fn main() -> Result<()> {
     state.filters.fts_query = saved.fts_query.clone();
     state.selected_session_id = saved.selected_session_id.clone();
     state.saved_state = saved;
-    state.initial_load(&conn)?;
-    state.warm_detail(&conn)?;
+
+    match schema_status {
+        db::SchemaStatus::Ok(_) => {
+            state.initial_load(&conn)?;
+            // If saved chips fully empty the list, drop them so the user sees
+            // something on launch rather than a blank dashboard.
+            if state.visible.is_empty()
+                && (state.filters.project.is_some()
+                    || state.filters.tag.is_some()
+                    || state.filters.file.is_some()
+                    || state.filters.fts_query.is_some())
+            {
+                state.filters.project = None;
+                state.filters.tag = None;
+                state.filters.file = None;
+                state.filters.fts_query = None;
+                state.initial_load(&conn)?;
+                state.status = app::StatusLine {
+                    text: "saved filters dropped (matched 0 rows)".into(),
+                    transient: true,
+                };
+            }
+            state.warm_detail(&conn)?;
+        }
+        db::SchemaStatus::Mismatch { found, expected } => {
+            state.status = app::StatusLine {
+                text: format!("unsupported schema v{found} (recall expects v{expected})"),
+                transient: true,
+            };
+        }
+        db::SchemaStatus::Missing(s) => {
+            state.status = app::StatusLine { text: s, transient: true };
+        }
+    }
+
+    // Install a panic hook that restores the terminal before delegating
+    // to the default. Without this, any panic leaves the terminal in
+    // alt-screen + raw mode and the shell is unusable until reset.
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::LeaveAlternateScreen,
+        );
+        let _ = crossterm::terminal::disable_raw_mode();
+        default_panic(info);
+    }));
 
     // Terminal setup
     crossterm::terminal::enable_raw_mode()?;
