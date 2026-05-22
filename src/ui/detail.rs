@@ -42,7 +42,7 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
         .render(area, buf);
 }
 
-fn render_lines(row: &SessionRow, state: &AppState) -> Vec<Line<'static>> {
+pub(crate) fn render_lines(row: &SessionRow, state: &AppState) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let now = Timestamp::now();
     let age = row

@@ -358,57 +358,7 @@ impl AppState {
         let Some(row) = self.selected_session().cloned() else {
             return;
         };
-        let extras = self
-            .detail_cache
-            .get(&row.session_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(Line::from(row.title.clone()));
-        lines.push(Line::from(""));
-        if !row.summary.is_empty() {
-            lines.push(Line::from(format!("Summary: {}", row.summary)));
-            lines.push(Line::from(""));
-        }
-        if !row.accomplishments.is_empty() {
-            lines.push(Line::from("Accomplishments:"));
-            for a in &row.accomplishments {
-                lines.push(Line::from(format!("  · {a}")));
-            }
-            lines.push(Line::from(""));
-        }
-        if !row.unresolved_threads.is_empty() {
-            lines.push(Line::from(format!(
-                "Unresolved ({}):",
-                row.unresolved_threads.len()
-            )));
-            for t in &row.unresolved_threads {
-                lines.push(Line::from(format!("  ⚠ {t}")));
-            }
-            lines.push(Line::from(""));
-        }
-        if !row.key_decisions.is_empty() {
-            lines.push(Line::from("Key decisions:"));
-            for d in &row.key_decisions {
-                lines.push(Line::from(format!("  · {} — {}", d.decision, d.rationale)));
-            }
-            lines.push(Line::from(""));
-        }
-        if !extras.tags.is_empty() {
-            lines.push(Line::from(format!("Tags: {}", extras.tags.join(", "))));
-        }
-        if !extras.files.is_empty() {
-            lines.push(Line::from(format!(
-                "Files ({}): {}",
-                extras.files.len(),
-                extras
-                    .files
-                    .iter()
-                    .map(|f| f.file_path.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
+        let lines = crate::ui::detail::render_lines(&row, self);
         self.input = InputMode::DetailModal(lines);
     }
 
