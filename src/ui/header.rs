@@ -56,7 +56,7 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     if chip_width + brand_w < total {
         let pad = total - chip_width - brand_w;
         chips.push(Span::raw(" ".repeat(pad)));
-        chips.push(Span::styled(brand, Style::default().fg(theme::PINK)));
+        chips.push(Span::styled(brand, Style::default().fg(theme::pink())));
     }
     let line = Line::from(chips);
     Paragraph::new(line).render(area, buf);
