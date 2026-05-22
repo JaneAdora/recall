@@ -1,7 +1,7 @@
 //! Bottom-pane detail of the focused session. Used by all four modes.
 
 use crate::app::AppState;
-use crate::model::{Pane, SessionRow};
+use crate::model::{FileAction, Pane, SessionRow};
 use crate::ui::theme;
 use jiff::Timestamp;
 use ratatui::buffer::Buffer;
@@ -43,63 +43,125 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
 }
 
 fn render_lines(row: &SessionRow, state: &AppState) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
+    let mut out: Vec<Line<'static>> = Vec::new();
     let now = Timestamp::now();
     let age = row
         .started_at
-        .map(|t| {
-            let s = (now.as_second() - t.as_second()).max(0);
-            humanize_secs(s)
-        })
+        .map(|t| humanize_secs((now.as_second() - t.as_second()).max(0)))
         .unwrap_or_else(|| "?".to_string());
-    out.push(Line::from(format!(
-        "{} · {} · {} ago · {} msgs · {} tools",
-        row.title,
-        row.source.as_str(),
-        age,
-        row.message_count,
-        row.tool_use_count
-    )));
-    if !row.summary.is_empty() {
-        out.push(Line::from(""));
-        out.push(Line::from(format!("Summary: {}", row.summary)));
+
+    // Title + source chip.
+    out.push(Line::from(vec![
+        Span::styled(row.title.clone(), theme::active_row()),
+        Span::raw("  "),
+        Span::styled(format!(" {} ", row.source.as_str()), theme::chip()),
+    ]));
+
+    // Dim metadata line.
+    let mut meta = format!("{age} ago · {} msgs · {} tools", row.message_count, row.tool_use_count);
+    if row.duration_seconds > 0 {
+        meta.push_str(&format!(" · {}", humanize_secs(row.duration_seconds as i64)));
     }
+    if !row.model.is_empty() {
+        meta.push_str(&format!(" · {}", row.model));
+    }
+    if let Some(b) = row.git_branch.as_deref().filter(|b| !b.is_empty()) {
+        meta.push_str(&format!(" · ⎇ {b}"));
+    }
+    out.push(Line::styled(meta, theme::dim()));
+
+    if !row.summary.is_empty() {
+        push_label(&mut out, "Summary");
+        out.push(Line::from(row.summary.clone()));
+    }
+
+    if !row.technologies.is_empty() {
+        push_label(&mut out, "Tech");
+        out.push(chips(&row.technologies, theme::chip()));
+    }
+
     let extras = state.detail_cache.get(&row.session_id);
     let tags: Vec<String> = extras.map(|d| d.tags.clone()).unwrap_or_default();
     if !tags.is_empty() {
-        out.push(Line::from(""));
-        let mut spans = vec![Span::raw("Tags: ")];
-        for (i, t) in tags.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::raw(", "));
-            }
-            spans.push(Span::styled(t.clone(), theme::tag_chip()));
+        push_label(&mut out, "Tags");
+        out.push(chips(&tags, theme::tag_chip()));
+    }
+
+    if !row.accomplishments.is_empty() {
+        push_label(&mut out, "Done");
+        for a in &row.accomplishments {
+            out.push(Line::from(vec![
+                Span::styled("  • ", theme::dim()),
+                Span::raw(a.clone()),
+            ]));
         }
-        out.push(Line::from(spans));
     }
-    let files: Vec<String> = extras
-        .map(|d| {
-            d.files
-                .iter()
-                .map(|f| format!("{} ({})", f.file_path, f.action))
-                .collect()
-        })
-        .unwrap_or_default();
+
+    if !row.key_decisions.is_empty() {
+        push_label(&mut out, "Decisions");
+        for d in &row.key_decisions {
+            out.push(Line::from(vec![
+                Span::styled("  • ", theme::dim()),
+                Span::styled(d.decision.clone(), theme::active_row()),
+            ]));
+            if !d.rationale.is_empty() {
+                out.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(d.rationale.clone(), theme::dim()),
+                ]));
+            }
+        }
+    }
+
+    let files = extras.map(|d| d.files.clone()).unwrap_or_default();
     if !files.is_empty() {
-        out.push(Line::from(""));
-        out.push(Line::from(format!("Files: {}", files.join(", "))));
+        push_label(&mut out, "Files");
+        for f in &files {
+            out.push(Line::from(vec![
+                Span::raw("  "),
+                Span::raw(f.file_path.clone()),
+                Span::raw("  "),
+                Span::styled(f.action.to_string(), action_style(&f.action)),
+            ]));
+        }
     }
+
     if !row.unresolved_threads.is_empty() {
-        out.push(Line::from(""));
-        out.push(Line::styled(
-            format!("Unresolved ({}):", row.unresolved_threads.len()),
-            theme::unresolved_badge(),
-        ));
+        push_label(&mut out, &format!("Unresolved ({})", row.unresolved_threads.len()));
         for t in &row.unresolved_threads {
-            out.push(Line::from(format!("  {} {}", theme::UNRESOLVED_BADGE, t)));
+            out.push(Line::from(vec![
+                Span::styled(format!("  {} ", theme::UNRESOLVED_BADGE), theme::unresolved_badge()),
+                Span::raw(t.clone()),
+            ]));
         }
     }
     out
+}
+
+/// Blank line + a styled section label.
+fn push_label(out: &mut Vec<Line<'static>>, label: &str) {
+    out.push(Line::from(""));
+    out.push(Line::styled(label.to_string(), theme::pane_header()));
+}
+
+/// One line of pill-style chips.
+fn chips(items: &[String], style: Style) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(format!(" {it} "), style));
+    }
+    Line::from(spans)
+}
+
+/// Color a file action: writes/edits accented, reads/searches dim.
+fn action_style(a: &FileAction) -> Style {
+    match a {
+        FileAction::Write | FileAction::Edit => theme::status_line(),
+        _ => theme::dim(),
+    }
 }
 
 fn humanize_secs(secs: i64) -> String {
