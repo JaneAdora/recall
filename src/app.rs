@@ -131,14 +131,16 @@ impl AppState {
             Some(q) if !q.is_empty() => match db::fts::fts_match(conn, q) {
                 Ok(hits) => Some(hits),
                 Err(e) => {
-                    // Roll back the bad query so the chip bar doesn't lie
-                    // about what's filtering. Preserve prior visible state.
+                    // Bad FTS query: drop it and surface the error, then fall
+                    // through to recompute visible + aggregates WITHOUT the fts
+                    // filter. Early-returning here left the list (and the
+                    // Files/Tags aggregates) reflecting the now-removed query.
                     self.status = StatusLine {
                         text: format!("FTS error: {e}"),
                         transient: true,
                     };
                     self.filters.fts_query = None;
-                    return Ok(());
+                    None
                 }
             },
             _ => None,
@@ -171,9 +173,6 @@ impl AppState {
             self.visible
                 .retain(|&i| !self.all_sessions[i].unresolved_threads.is_empty());
         }
-        if self.selected >= self.visible.len() {
-            self.selected = self.visible.len().saturating_sub(1);
-        }
         match self.mode {
             Mode::Sessions | Mode::Unresolved => {}
             Mode::Files => {
@@ -192,6 +191,12 @@ impl AppState {
                     .collect();
                 self.tags_agg = db::tags::load_tag_aggregates(conn, &ids)?;
             }
+        }
+        // Clamp selection against the mode's actual list length (visible for
+        // Sessions/Unresolved; the rebuilt aggregate rows for Files/Tags).
+        let len = self.list_len();
+        if self.selected >= len {
+            self.selected = len.saturating_sub(1);
         }
         Ok(())
     }

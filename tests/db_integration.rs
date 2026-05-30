@@ -178,6 +178,22 @@ fn fts_malformed_query_errors() {
 }
 
 #[test]
+fn fts_error_recomputes_without_filter() {
+    let (_keep, path) = fixture::build_fixture_db();
+    let conn = db::open_readonly(&path).unwrap();
+    let mut s = AppState::empty();
+    s.filters.window = recall::model::Window::All;
+    s.initial_load(&conn).unwrap();
+    let baseline = s.visible.len();
+    // A malformed FTS query must be dropped and the list recomputed without it,
+    // not left stale behind a cleared chip.
+    s.filters.fts_query = Some("\"unmatched".to_string());
+    s.re_apply_filters(&conn).unwrap();
+    assert!(s.filters.fts_query.is_none(), "bad fts query cleared");
+    assert_eq!(s.visible.len(), baseline, "visible recomputed without the fts filter");
+}
+
+#[test]
 fn initial_load_populates_state() {
     let (_keep, path) = fixture::build_fixture_db();
     let conn = db::open_readonly(&path).unwrap();
