@@ -118,13 +118,9 @@ fn main() -> Result<()> {
         }
     }
 
-    // Panic hook: restore terminal before delegating to default handler.
-    let default_panic = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen,);
-        let _ = crossterm::terminal::disable_raw_mode();
-        default_panic(info);
-    }));
+    // Install the shared panic hook BEFORE terminal setup so a panic during
+    // setup also restores the terminal.
+    suite_term::panic::install_panic_hook();
 
     crossterm::terminal::enable_raw_mode()?;
     let mut out = stdout();

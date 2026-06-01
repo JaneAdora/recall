@@ -1,34 +1,19 @@
-//! Side-effecting actions: build resume commands, encode for OSC 52
-//! clipboard, write to stdout.
+//! Side-effecting actions: build resume commands, copy to the OSC 52
+//! clipboard via the shared suite-term crate.
 
 use crate::model::{SessionRow, Source};
-use anyhow::Result;
-use base64::Engine;
-
-/// Encode a string as an OSC 52 escape sequence: `\x1b]52;c;<base64>\x07`
-pub fn osc52_encode(s: &str) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(s);
-    format!("\x1b]52;c;{b64}\x07")
-}
-
-/// Single-quote a shell argument so spaces / metachars in paths don't
-/// misfire the resume command. Embedded single quotes are escaped as `'\''`.
-fn shell_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".into();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use suite_term::clipboard::emit_osc52;
+use suite_term::quote::shell_quote;
 
 /// Build the resume command for a session row. See spec §"Resume Command Format".
 /// Returns (command, warning) — warning is Some when cwd is unexpectedly empty
-/// for a cc/opencode row.
+/// for a cc/opencode row. All dynamic tokens (cwd, session_id) are shell-quoted.
 pub fn resume_command(row: &SessionRow) -> (String, Option<String>) {
     match row.source {
         Source::Cc => {
             if row.cwd.is_empty() {
                 (
-                    format!("claude --resume {}", row.session_id),
+                    format!("claude --resume {}", shell_quote(&row.session_id)),
                     Some("cwd is empty; omitted cd prefix".into()),
                 )
             } else {
@@ -36,7 +21,7 @@ pub fn resume_command(row: &SessionRow) -> (String, Option<String>) {
                     format!(
                         "cd {} && claude --resume {}",
                         shell_quote(&row.cwd),
-                        row.session_id
+                        shell_quote(&row.session_id)
                     ),
                     None,
                 )
@@ -45,7 +30,7 @@ pub fn resume_command(row: &SessionRow) -> (String, Option<String>) {
         Source::OpenCode => {
             if row.cwd.is_empty() {
                 (
-                    format!("opencode -s {}", row.session_id),
+                    format!("opencode -s {}", shell_quote(&row.session_id)),
                     Some("cwd is empty; omitted cd prefix".into()),
                 )
             } else {
@@ -53,30 +38,30 @@ pub fn resume_command(row: &SessionRow) -> (String, Option<String>) {
                     format!(
                         "cd {} && opencode -s {}",
                         shell_quote(&row.cwd),
-                        row.session_id
+                        shell_quote(&row.session_id)
                     ),
                     None,
                 )
             }
         }
-        Source::Hermes => (format!("hermes --resume {}", row.session_id), None),
+        Source::Hermes => (
+            format!("hermes --resume {}", shell_quote(&row.session_id)),
+            None,
+        ),
     }
 }
 
-/// Write the OSC 52 sequence to stdout. The terminal honors or drops it.
-pub fn copy_to_clipboard(s: &str) -> Result<()> {
-    use std::io::Write;
-    let seq = osc52_encode(s);
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(seq.as_bytes())?;
-    stdout.flush()?;
-    Ok(())
+/// Copy `s` to the clipboard via OSC 52. Best-effort: the terminal honors or
+/// drops it, and the payload is capped at a char boundary <= 4096 bytes.
+pub fn copy_to_clipboard(s: &str) {
+    emit_osc52(s);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Source;
+    use suite_term::clipboard::osc52_sequence;
 
     fn row(source: Source, cwd: &str, session_id: &str) -> SessionRow {
         SessionRow {
@@ -103,7 +88,8 @@ mod tests {
 
     #[test]
     fn osc52_envelope_round_trips() {
-        let out = osc52_encode("hello");
+        use base64::Engine;
+        let out = osc52_sequence("hello").sequence;
         assert!(out.starts_with("\x1b]52;c;"));
         assert!(out.ends_with('\x07'));
         let body = &out[7..out.len() - 1];
@@ -117,10 +103,7 @@ mod tests {
     fn resume_cc_with_cwd() {
         let r = row(Source::Cc, "/home/jane/projects/recall", "abc-123");
         let (cmd, warn) = resume_command(&r);
-        assert_eq!(
-            cmd,
-            "cd '/home/jane/projects/recall' && claude --resume abc-123"
-        );
+        assert_eq!(cmd, "cd /home/jane/projects/recall && claude --resume abc-123");
         assert!(warn.is_none());
     }
 
@@ -153,7 +136,7 @@ mod tests {
     fn resume_opencode_uses_dash_s() {
         let r = row(Source::OpenCode, "/home/jane", "ses_xyz");
         let (cmd, _) = resume_command(&r);
-        assert_eq!(cmd, "cd '/home/jane' && opencode -s ses_xyz");
+        assert_eq!(cmd, "cd /home/jane && opencode -s ses_xyz");
     }
 
     #[test]

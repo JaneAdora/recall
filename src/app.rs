@@ -567,7 +567,7 @@ impl AppState {
             return Ok(());
         };
         let (cmd, warn) = actions::resume_command(row);
-        actions::copy_to_clipboard(&cmd)?;
+        actions::copy_to_clipboard(&cmd);
         let preview: String = if cmd.chars().count() > 40 {
             let mut p: String = cmd.chars().take(40).collect();
             p.push('…');
@@ -590,7 +590,7 @@ impl AppState {
         let Some(row) = self.selected_session() else {
             return Ok(());
         };
-        actions::copy_to_clipboard(&row.session_id)?;
+        actions::copy_to_clipboard(&row.session_id);
         self.status = StatusLine {
             text: format!("copied id: {}", row.session_id),
             transient: false,
