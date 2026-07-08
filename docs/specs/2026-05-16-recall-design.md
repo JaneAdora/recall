@@ -46,7 +46,7 @@ Vertical stack, same shape as wt. Top pane = the active mode's primary list, bot
 │ SESSIONS (724)                                       │
 │ ▸ 5m   skai-work    T3 alias setup                   │
 │   2h   gd2md2html   Brand site refresh           ⚠   │
-│   1d   X-Team       Footer fix                       │
+│   1d   Acme Corp    Footer fix                       │
 │   1d   skai-work    SMS hook flakiness            ⚠  │
 │   2d   skai-work    Truncated changelog           ⚠  │
 │   3d   gd2md2html   FTS5 search wiring               │
